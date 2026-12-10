@@ -1,6 +1,6 @@
 {
   "name": "dsh-rewind-plugin",
-  "version": "0.26.0",
+  "version": "0.26.0-ops.1",
   "description": "In-window conversation rewind with workspace file restore",
   "icon": "./assets/icon.svg",
   "keywords": [
@@ -14,11 +14,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SiriLee/dsh-rewind.git"
+    "url": "git+https://github.com/SUZUNAMI/dsh-rewind.git"
   },
-  "homepage": "https://github.com/SiriLee/dsh-rewind#readme",
+  "homepage": "https://github.com/SUZUNAMI/dsh-rewind#readme",
   "bugs": {
-    "url": "https://github.com/SiriLee/dsh-rewind/issues"
+    "url": "https://github.com/SUZUNAMI/dsh-rewind/issues"
   },
   "license": "MIT",
   "engines": {

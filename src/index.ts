@@ -23,6 +23,8 @@
  * @module dsh-rewind
  */
 
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { join, posix, relative, sep } from 'node:path'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { FileSystem } from '@deepseek-ai/dsh-fs'
@@ -121,7 +123,21 @@ function isFileCheckpointingEnabled(config: Config | undefined): boolean {
  * `str_replace_editor` is not tracked: it is an optional package, not a
  * default tool.
  */
-const TRACKED_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+const TRACKED_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'ops_write_file',
+  'ops_edit_file',
+  'ops_copy',
+  'ops_move',
+  'ops_remove',
+  'ops_replace',
+])
+
+const OPS_REPLACE_SKIP_DIRS = new Set(['.git', 'node_modules', '.dsh-ops'])
+const OPS_REPLACE_MAX_SCAN_FILES = 2000
+const OPS_REPLACE_MAX_MATCHED_FILES = 200
 
 /**
  * Whether a session is a subagent child: a direct-delegation session this
@@ -163,17 +179,122 @@ export function applyPatchPaths(input: string): readonly string[] {
   return [...new Set(paths)]
 }
 
-/** Paths a tracked tool call mutates, in call order. */
-function mutationPathsOf(exec: ToolExecution): readonly string[] {
+/** Paths a tracked tool call mutates, in call order. Exported for tests. */
+export function mutationPathsOf(exec: Pick<ToolExecution, 'name' | 'arguments'>): readonly string[] {
+  const args = (exec.arguments ?? {}) as Record<string, unknown>
   if (exec.name === 'write' || exec.name === 'edit') {
-    const path = (exec.arguments as { file_path?: unknown }).file_path
-    return typeof path === 'string' ? [path] : []
+    const path = args.file_path
+    return typeof path === 'string' && path.length > 0 ? [path] : []
   }
   if (exec.name === 'apply_patch') {
-    const input = (exec.arguments as { input?: unknown }).input
+    const input = args.input
     return typeof input === 'string' ? applyPatchPaths(input) : []
   }
+  if (exec.name === 'ops_write_file' || exec.name === 'ops_edit_file') {
+    if (args.dryRun === true) return []
+    const path = args.path
+    return typeof path === 'string' && path.length > 0 ? [path] : []
+  }
+  if (exec.name === 'ops_remove') {
+    const path = args.path
+    return typeof path === 'string' && path.length > 0 ? [path] : []
+  }
+  if (exec.name === 'ops_copy') {
+    const to = args.to
+    return typeof to === 'string' && to.length > 0 ? [to] : []
+  }
+  if (exec.name === 'ops_move') {
+    const out: string[] = []
+    if (typeof args.path === 'string' && args.path.length > 0) out.push(args.path)
+    if (typeof args.to === 'string' && args.to.length > 0 && args.to !== args.path) out.push(args.to)
+    return out
+  }
+  if (exec.name === 'ops_replace') {
+    if (args.dryRun === true) return []
+    if (typeof args.pattern !== 'string' || args.pattern.length === 0) return []
+    const root = typeof args.path === 'string' && args.path.trim().length > 0 ? args.path : '.'
+    return [root]
+  }
   return []
+}
+
+function matchesOpsGlob(relPosix: string, globs: readonly string[] | undefined): boolean {
+  if (globs === undefined || globs.length === 0) return true
+  const matcher = (posix as { matchesGlob?: (path: string, pattern: string) => boolean }).matchesGlob
+  if (typeof matcher !== 'function') return true
+  const positives: string[] = []
+  const negatives: string[] = []
+  for (const raw of globs) {
+    if (typeof raw !== 'string' || raw.length === 0) continue
+    if (raw.startsWith('!')) negatives.push(raw.slice(1))
+    else positives.push(raw)
+  }
+  if (positives.length > 0 && !positives.some(g => matcher(relPosix, g))) return false
+  if (negatives.some(g => matcher(relPosix, g))) return false
+  return true
+}
+
+/**
+ * Bounded pre-touch file discovery for directory-level `ops_replace`.
+ * Only returns regular non-symlink UTF-8 files containing the literal pattern.
+ * Exported for tests.
+ */
+export async function collectOpsReplaceTargets(
+  rootPath: string,
+  pattern: string,
+  globs: readonly string[] | undefined,
+  maxFileBytes: number,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  const aborted = (): boolean => signal?.aborted === true
+  if (pattern.length === 0 || aborted()) return []
+  let rootStat
+  try {
+    rootStat = await lstat(rootPath)
+  } catch {
+    return []
+  }
+  if (rootStat.isSymbolicLink()) return []
+  if (rootStat.isFile()) return [rootPath]
+  if (!rootStat.isDirectory()) return []
+
+  const matched: string[] = []
+  const queue: string[] = [rootPath]
+  let scanned = 0
+
+  while (queue.length > 0 && scanned < OPS_REPLACE_MAX_SCAN_FILES && matched.length < OPS_REPLACE_MAX_MATCHED_FILES) {
+    if (aborted()) break
+    const dir = queue.shift()!
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      if (aborted() || scanned >= OPS_REPLACE_MAX_SCAN_FILES || matched.length >= OPS_REPLACE_MAX_MATCHED_FILES) break
+      if (ent.isSymbolicLink()) continue
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        if (!OPS_REPLACE_SKIP_DIRS.has(ent.name)) queue.push(full)
+        continue
+      }
+      if (!ent.isFile()) continue
+      scanned++
+      const relPosix = relative(rootPath, full).split(sep).join('/')
+      if (!matchesOpsGlob(relPosix, globs)) continue
+      try {
+        const st = await lstat(full)
+        if (!st.isFile() || st.nlink > 1) continue
+        if (maxFileBytes > 0 && st.size > maxFileBytes) continue
+        const text = await readFile(full, 'utf8')
+        if (text.includes(pattern)) matched.push(full)
+      } catch {
+        continue
+      }
+    }
+  }
+  return matched
 }
 
 /** True for the harness fs abort (a normal cancel, never a diagnostic). */
@@ -195,6 +316,7 @@ async function captureFirstTouch(
   workingDirectory: WorkingDirectoryService,
   store: SnapshotStore,
   exec: ToolExecution,
+  config?: Config,
 ): Promise<void> {
   if (!TRACKED_TOOLS.has(exec.name)) return
   const agent = exec.agent
@@ -218,6 +340,19 @@ async function captureFirstTouch(
     }
     // A non-local backend has no host path a node:fs restore could safely touch.
     if (fs.processPathFromHostPath(target.displayPath) === undefined) continue
+    if (exec.name === 'ops_replace') {
+      const args = (exec.arguments ?? {}) as { pattern?: unknown; glob?: unknown }
+      const pattern = typeof args.pattern === 'string' ? args.pattern : ''
+      const globs = Array.isArray(args.glob) ? args.glob.filter((g): g is string => typeof g === 'string') : undefined
+      const maxBytes = config?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+      const targets = await collectOpsReplaceTargets(target.displayPath, pattern, globs, maxBytes, exec.signal)
+      for (const filePath of targets) {
+        if (fs.processPathFromHostPath(filePath) === undefined) continue
+        const { warnings } = await store.captureFirstTouch(agent.session.id, filePath)
+        for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${warning}`)
+      }
+      continue
+    }
     const { warnings } = await store.captureFirstTouch(agent.session.id, target.displayPath)
     for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${warning}`)
   }
@@ -780,7 +915,7 @@ export function apply(ctx: Context, config?: Config): void {
             await store.abandonCurrent(session.id).catch(() => undefined)
           }
         } else {
-          await captureFirstTouch(ctx, fs, workingDirectory, store, exec)
+          await captureFirstTouch(ctx, fs, workingDirectory, store, exec, config)
         }
       } catch (error) {
         ctx.logger.warn(`[dsh-rewind] first-touch capture failed for ${exec.name}: ${error instanceof Error ? error.message : String(error)}`)
